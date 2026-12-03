@@ -2438,11 +2438,18 @@ pub fn decode_id_pk_dtls(
     signed: &[u8],
     key: &sign::PublicKey,
 ) -> ResultType<(String, [u8; 32], String, u32)> {
+    let (res, pk) = verify_id_pk(signed, key)?;
+    Ok((res.id, pk, res.dtls_fingerprint, res.kx_version))
+}
+
+/// The whole verified identity, for callers that need fields beyond `decode_id_pk_dtls`'s
+/// (the ML-KEM key of the hybrid key exchange), with its X25519 key checked and extracted.
+pub fn verify_id_pk(signed: &[u8], key: &sign::PublicKey) -> ResultType<(IdPk, [u8; 32])> {
     let res = IdPk::parse_from_bytes(
         &sign::verify(signed, key).map_err(|_| anyhow!("Signature mismatch"))?,
     )?;
     if let Some(pk) = get_pk(&res.pk) {
-        Ok((res.id, pk, res.dtls_fingerprint, res.kx_version))
+        Ok((res, pk))
     } else {
         bail!("Wrong their public length");
     }

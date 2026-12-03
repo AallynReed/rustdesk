@@ -284,7 +284,15 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
         let advertised = if stream.is_webrtc() {
             0
         } else {
-            tcp::KX_VERSION_LATEST
+            tcp::KX_VERSION_HYBRID
+        };
+        // A fresh ML-KEM-768 keypair per handshake, offered under our signature. WebRTC keeps
+        // DTLS alone and offers none.
+        let (mlkem_dk, mlkem_ek) = if advertised == tcp::KX_VERSION_HYBRID {
+            let (dk, ek) = hbb_common::pqkx::generate();
+            (Some(dk), Bytes::from(ek))
+        } else {
+            (None, Bytes::new())
         };
         msg_out.set_signed_id(SignedId {
             id: sign::sign(
@@ -293,6 +301,7 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
                     pk: Bytes::from(our_pk_b.0.to_vec()),
                     dtls_fingerprint,
                     kx_version: advertised,
+                    mlkem_ek: mlkem_ek.clone(),
                     ..Default::default()
                 }
                 .write_to_bytes()
@@ -321,6 +330,15 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
                                     advertised
                                 );
                             }
+                            let key = if pk.kx_version == tcp::KX_VERSION_HYBRID {
+                                let dk = mlkem_dk
+                                    .as_ref()
+                                    .context("Handshake failed: hybrid picked but not offered")?;
+                                let ss = hbb_common::pqkx::decapsulate(dk, &pk.mlkem_ct)?;
+                                hbb_common::pqkx::combine(&key, &ss, &mlkem_ek, &pk.mlkem_ct)?
+                            } else {
+                                key
+                            };
                             stream.set_negotiated_key(
                                 key,
                                 false,

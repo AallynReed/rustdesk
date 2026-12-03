@@ -28,7 +28,7 @@ use uuid::Uuid;
 use crate::{
     check_port,
     common::input::{MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT, MOUSE_TYPE_DOWN, MOUSE_TYPE_UP},
-    create_symmetric_key_msg, decode_id_pk, decode_id_pk_dtls, dtls_fingerprint_bound, get_rs_pk,
+    create_symmetric_key_msg, decode_id_pk, dtls_fingerprint_bound, get_rs_pk, verify_id_pk,
     is_keyboard_mode_supported,
     kcp_stream::KcpStream,
     secure_tcp, secure_tcp_required,
@@ -1704,9 +1704,14 @@ impl Client {
                 let bytes = res?;
                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
                     if let Some(message::Union::SignedId(si)) = msg_in.union {
-                        if let Ok((id, their_pk_b, signed_fp, kx_version)) =
-                            decode_id_pk_dtls(&si.id, &sign_pk)
-                        {
+                        if let Ok((signed_id, their_pk_b)) = verify_id_pk(&si.id, &sign_pk) {
+                            let IdPk {
+                                id,
+                                dtls_fingerprint: signed_fp,
+                                kx_version,
+                                mlkem_ek,
+                                ..
+                            } = signed_id;
                             if id == peer_id {
                                 // WebRTC only: bind the DTLS channel to the verified peer identity.
                                 // webrtc-rs already bound the certificate to the remote SDP, so
@@ -1727,13 +1732,28 @@ impl Client {
                                 let picked = if is_webrtc {
                                     0
                                 } else {
-                                    hbb_common::tcp::kx_version_for(kx_version)
+                                    hbb_common::tcp::kx_version_peer_for(
+                                        kx_version,
+                                        !mlkem_ek.is_empty(),
+                                    )
                                 };
+                                // Hybrid: a malformed signed ML-KEM key fails the handshake
+                                // rather than quietly running the X25519-only versions.
+                                let (mlkem_ct, key) =
+                                    if picked == hbb_common::tcp::KX_VERSION_HYBRID {
+                                        let (ct, ss) = hbb_common::pqkx::encapsulate(&mlkem_ek)?;
+                                        let key =
+                                            hbb_common::pqkx::combine(&key, &ss, &mlkem_ek, &ct)?;
+                                        (ct, key)
+                                    } else {
+                                        (Vec::new(), key)
+                                    };
                                 let mut msg_out = Message::new();
                                 msg_out.set_public_key(PublicKey {
                                     asymmetric_value: asymmetric_value.clone(),
                                     symmetric_value,
                                     kx_version: picked,
+                                    mlkem_ct: mlkem_ct.into(),
                                     ..Default::default()
                                 });
                                 timeout(CONNECT_TIMEOUT, conn.send(&msg_out)).await??;
@@ -5834,7 +5854,8 @@ mod kx_tests {
     use super::*;
     use hbb_common::{
         sodiumoxide::crypto::box_,
-        tcp::{Encrypt, FramedStream, KxTranscript, KX_VERSION_LATEST},
+        pqkx,
+        tcp::{Encrypt, FramedStream, KxTranscript, KX_VERSION_HYBRID, KX_VERSION_LATEST},
     };
 
     const PEER_ID: &str = "123456789";
@@ -5865,24 +5886,34 @@ mod kx_tests {
     /// A stand-in controlled peer on loopback. It advertises `advertised` in its signed identity
     /// and runs the key under `run`, or under the version the controller picked when `run` is
     /// `None`, then sends one message and reads one. Returns the host, its identity as the
-    /// rendezvous server would sign it, and what it saw.
+    /// rendezvous server would sign it, and what it saw. `mlkem` is the ML-KEM-768 key it signs
+    /// (`None` offers none) and whether it mixes the controller's ML-KEM secret into the key.
     async fn controlled_stub(
         advertised: u32,
         run: Option<u32>,
+        mlkem: Option<bool>,
         rs_sk: sign::SecretKey,
     ) -> (String, Vec<u8>, oneshot::Receiver<Seen>) {
         let (sign_pk, sign_sk) = sign::gen_keypair();
-        let id_pk = |pk: &[u8], kx_version| {
+        let id_pk = |pk: &[u8], kx_version, mlkem_ek: &[u8]| {
             IdPk {
                 id: PEER_ID.to_owned(),
                 pk: pk.to_vec().into(),
                 kx_version,
+                mlkem_ek: mlkem_ek.to_vec().into(),
                 ..Default::default()
             }
             .write_to_bytes()
             .unwrap()
         };
-        let signed_id_pk = sign::sign(&id_pk(&sign_pk.0, 0), &rs_sk);
+        let signed_id_pk = sign::sign(&id_pk(&sign_pk.0, 0, &[]), &rs_sk);
+        let (mlkem_dk, mlkem_ek) = match mlkem {
+            Some(_) => {
+                let (dk, ek) = pqkx::generate();
+                (Some(dk), ek)
+            }
+            None => (None, Vec::new()),
+        };
         let listener = hbb_common::tcp::new_listener("127.0.0.1:0", false)
             .await
             .unwrap();
@@ -5894,7 +5925,7 @@ mod kx_tests {
             let (our_pk_b, our_sk_b) = box_::gen_keypair();
             let mut msg = Message::new();
             msg.set_signed_id(SignedId {
-                id: sign::sign(&id_pk(&our_pk_b.0, advertised), &sign_sk).into(),
+                id: sign::sign(&id_pk(&our_pk_b.0, advertised, &mlkem_ek), &sign_sk).into(),
                 ..Default::default()
             });
             s.send(&msg).await.unwrap();
@@ -5904,8 +5935,14 @@ mod kx_tests {
             else {
                 panic!("expected the controller's public key");
             };
-            let key =
+            let mut key =
                 Encrypt::decode(&pk.symmetric_value, &pk.asymmetric_value, &our_sk_b).unwrap();
+            if let (Some(dk), Some(true)) = (&mlkem_dk, mlkem) {
+                if pk.kx_version == KX_VERSION_HYBRID {
+                    let ss = pqkx::decapsulate(dk, &pk.mlkem_ct).unwrap();
+                    key = pqkx::combine(&key, &ss, &mlkem_ek, &pk.mlkem_ct).unwrap();
+                }
+            }
             let t = KxTranscript {
                 initiator_pk: &pk.asymmetric_value,
                 responder_pk: &our_pk_b.0,
@@ -5930,9 +5967,9 @@ mod kx_tests {
 
     /// The controller's handshake against the stub, then one application message each way.
     /// Returns what the stub saw and whether the stub's message decrypted on this side.
-    async fn handshake(advertised: u32, run: Option<u32>) -> (Seen, bool) {
+    async fn handshake(advertised: u32, run: Option<u32>, mlkem: Option<bool>) -> (Seen, bool) {
         let (rs_pk, rs_sk) = sign::gen_keypair();
-        let (host, signed_id_pk, seen) = controlled_stub(advertised, run, rs_sk).await;
+        let (host, signed_id_pk, seen) = controlled_stub(advertised, run, mlkem, rs_sk).await;
         let mut conn = connect_tcp(host, 3000).await.unwrap();
         let pk =
             Client::secure_connection(PEER_ID, signed_id_pk, &crate::encode64(rs_pk.0), &mut conn)
@@ -5946,14 +5983,14 @@ mod kx_tests {
 
     #[tokio::test]
     async fn test_new_peers_pick_version_1_and_exchange_application_data() {
-        let (seen, decrypted) = handshake(KX_VERSION_LATEST, None).await;
+        let (seen, decrypted) = handshake(KX_VERSION_LATEST, None, None).await;
         assert_eq!(seen.picked, 1);
         assert!(seen.decrypted && decrypted);
     }
 
     #[tokio::test]
     async fn test_a_peer_without_versions_gets_version_0() {
-        let (seen, decrypted) = handshake(0, Some(0)).await;
+        let (seen, decrypted) = handshake(0, Some(0), None).await;
         assert_eq!(seen.picked, 0);
         assert!(seen.decrypted && decrypted);
     }
@@ -5962,8 +5999,37 @@ mod kx_tests {
     async fn test_a_pick_lowered_in_transit_decrypts_nothing() {
         // The controlled side takes 0 from a controller without versions, so a lowered pick is
         // caught by the keys disagreeing on the first application message, not before.
-        let (seen, decrypted) = handshake(KX_VERSION_LATEST, Some(0)).await;
+        let (seen, decrypted) = handshake(KX_VERSION_LATEST, Some(0), None).await;
         assert_eq!(seen.picked, 1);
+        assert!(!seen.decrypted && !decrypted);
+    }
+
+    #[tokio::test]
+    async fn test_peers_offering_ml_kem_pick_hybrid_and_exchange_application_data() {
+        let (seen, decrypted) = handshake(KX_VERSION_HYBRID, None, Some(true)).await;
+        assert_eq!(seen.picked, KX_VERSION_HYBRID);
+        assert!(seen.decrypted && decrypted);
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_without_a_signed_ml_kem_key_falls_back_to_version_1() {
+        let (seen, decrypted) = handshake(KX_VERSION_HYBRID, None, None).await;
+        assert_eq!(seen.picked, 1);
+        assert!(seen.decrypted && decrypted);
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_keys_depend_on_the_ml_kem_secret() {
+        // A side that runs the hybrid version on the X25519 key alone must not agree.
+        let (seen, decrypted) = handshake(KX_VERSION_HYBRID, None, Some(false)).await;
+        assert_eq!(seen.picked, KX_VERSION_HYBRID);
+        assert!(!seen.decrypted && !decrypted);
+    }
+
+    #[tokio::test]
+    async fn test_a_hybrid_pick_lowered_in_transit_decrypts_nothing() {
+        let (seen, decrypted) = handshake(KX_VERSION_HYBRID, Some(1), Some(true)).await;
+        assert_eq!(seen.picked, KX_VERSION_HYBRID);
         assert!(!seen.decrypted && !decrypted);
     }
 }

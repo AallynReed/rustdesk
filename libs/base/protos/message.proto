@@ -715,6 +715,8 @@ message PublicKey {
   // The key exchange version the controller picked, the highest both sides speak; absent,
   // i.e. 0, is the original scheme.
   uint32 kx_version = 3;
+  // ML-KEM-768 ciphertext to the peer's signed mlkem_ek; set only for the hybrid version.
+  bytes mlkem_ct = 1001;
 }
 
 message SignedId { bytes id = 1; }
